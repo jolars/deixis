@@ -60,11 +60,13 @@ shipped stdio surface.
   implementations, references, and post-edit diagnostics. Do not require
   document-symbol calls or any Deixis call when a task has no semantic
   navigation need.
-- [ ] Record per-call MCP latency, result size, item count, and failure status so
-  token and time overhead can be attributed to individual operations.
-- [ ] Calibrate the revised treatment on three to five navigation-heavy tasks
-  involving cross-module references, traits or interfaces, re-exports, or name
-  collisions before running the full pilot.
+- [x] Configure the Rust pilot with a control arm and two Deixis arms, with and
+  without instructions. Stop at task boundaries when the run budget is low.
+- [x] Report tool adoption, outcomes, and token usage coverage by arm.
+- [ ] Record MCP result size and item count to assess the overhead of individual
+  operations alongside observed latency and outcomes.
+- [ ] Check tool adoption on navigation-heavy tasks involving cross-module
+  references, traits, re-exports, or name collisions.
 - [ ] Run the pilot and publish the first benchmark results with pinned Codex,
   Deixis, and language-server versions.
 - [ ] Expand the task set beyond Rust before drawing multilingual conclusions.

@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterable, Sequence
+from itertools import groupby
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -39,6 +40,20 @@ DEFAULT_INSTRUCTION = (
     "back to ordinary repository tools."
 )
 TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+AGENT_INSTRUCTION_FILES = ("AGENTS.md", "AGENTS.override.md")
+TRIAL_OVERHEAD_SECONDS = 60
+TOOL_EVENT_TYPES = {
+    "mcp_tool_call": "mcp_calls",
+    "command_execution": "command_executions",
+    "file_change": "file_changes",
+}
+TOKEN_FIELDS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "uncached_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+)
 
 
 class BenchmarkError(Exception):
@@ -436,9 +451,19 @@ def build_codex_command(config: BenchmarkConfig, arm: Arm, worktree: Path) -> li
     return command
 
 
+def _tool_outcome(status: Any) -> str:
+    if status in ("error", "failed", "failure", "declined"):
+        return "failed"
+    if status == "completed":
+        return "succeeded"
+    return "unknown"
+
+
 def collect_event_metrics(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
     usage: dict[str, Any] | None = None
-    calls: dict[str, dict[str, Any]] = {}
+    activity: dict[str, dict[str, dict[str, Any]]] = {
+        key: {} for key in TOOL_EVENT_TYPES
+    }
     first_edit: float | None = None
 
     for record in records:
@@ -453,47 +478,74 @@ def collect_event_metrics(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
         if not isinstance(item, dict):
             continue
         item_type = item.get("type")
-        if item_type in {"file_change", "file_edit"} and first_edit is None:
+        if item_type == "file_edit":
+            item_type = "file_change"
+        if item_type == "file_change" and first_edit is None:
             first_edit = elapsed
-        if item_type != "mcp_tool_call":
+        if item_type not in activity:
             continue
+        calls = activity[item_type]
         item_id = str(item.get("id", f"unknown-{len(calls)}"))
         call = calls.setdefault(
             item_id,
             {
                 "id": item_id,
-                "server": item.get("server") or item.get("server_name"),
-                "tool": item.get("tool") or item.get("tool_name") or item.get("name"),
                 "status": None,
+                "outcome": "unknown",
                 "started_seconds": None,
                 "completed_seconds": None,
                 "elapsed_seconds": None,
             },
         )
+        if item_type == "mcp_tool_call":
+            call["server"] = (
+                item.get("server") or item.get("server_name") or call.get("server")
+            )
+            call["tool"] = (
+                item.get("tool")
+                or item.get("tool_name")
+                or item.get("name")
+                or call.get("tool")
+            )
+        elif item_type == "command_execution":
+            if "command" in item:
+                call["command"] = item["command"]
+            if "exit_code" in item:
+                call["exit_code"] = item["exit_code"]
+        elif "changes" in item:
+            call["changes"] = item["changes"]
+
         if event_type == "item.started":
             call["started_seconds"] = elapsed
         if event_type in {"item.completed", "item.failed"}:
             call["completed_seconds"] = elapsed
-            call["status"] = item.get("status") or (
-                "failed" if event_type == "item.failed" else "completed"
-            )
+            call["status"] = item.get("status")
+            exit_code = call.get("exit_code")
+            if (
+                event_type == "item.failed"
+                or item.get("error") is not None
+                or (type(exit_code) is int and exit_code != 0)
+            ):
+                call["outcome"] = "failed"
+            else:
+                call["outcome"] = _tool_outcome(call["status"])
         started = call.get("started_seconds")
         completed = call.get("completed_seconds")
         if isinstance(started, (int, float)) and isinstance(completed, (int, float)):
             call["elapsed_seconds"] = completed - started
 
-    ordered_calls = sorted(
-        calls.values(),
-        key=lambda call: (
-            call["started_seconds"] is None,
-            call["started_seconds"] or 0,
-            call["id"],
-        ),
-    )
-    failure_count = sum(
-        str(call.get("status", "")).lower() in {"error", "failed", "failure"}
-        for call in ordered_calls
-    )
+    tool_metrics = {
+        key: sorted(
+            activity[item_type].values(),
+            key=lambda call: (
+                call["started_seconds"] is None,
+                call["started_seconds"] or 0,
+                call["id"],
+            ),
+        )
+        for item_type, key in TOOL_EVENT_TYPES.items()
+    }
+    mcp_calls = tool_metrics["mcp_calls"]
 
     def usage_value(key: str) -> int | None:
         if usage is None:
@@ -515,9 +567,9 @@ def collect_event_metrics(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "output_tokens": usage_value("output_tokens"),
         "reasoning_output_tokens": usage_value("reasoning_output_tokens"),
         "time_to_first_edit_seconds": first_edit,
-        "mcp_call_count": len(ordered_calls),
-        "mcp_failure_count": failure_count,
-        "mcp_calls": ordered_calls,
+        "mcp_call_count": len(mcp_calls),
+        "mcp_failure_count": sum(call["outcome"] == "failed" for call in mcp_calls),
+        **tool_metrics,
     }
 
 
@@ -614,11 +666,12 @@ def _validate_static(config: BenchmarkConfig, output: Path | None = None) -> Non
 def _validate_codex_home(path: Path, codex_command: str) -> None:
     if not path.is_dir():
         raise BenchmarkError(f"benchmark Codex home does not exist: {path}")
-    instructions = path / "AGENTS.md"
-    if instructions.exists():
-        raise BenchmarkError(
-            f"benchmark Codex home must not contain AGENTS.md: {instructions}"
-        )
+    for filename in AGENT_INSTRUCTION_FILES:
+        instructions = path / filename
+        if instructions.exists():
+            raise BenchmarkError(
+                f"benchmark Codex home must not contain {filename}: {instructions}"
+            )
     environment = os.environ.copy()
     for name in USAGE_BILLED_CREDENTIALS:
         environment.pop(name, None)
@@ -651,7 +704,9 @@ def _check_worktree_contamination(worktree: Path) -> None:
         re.compile(r"prefer.{0,100}\bdeixis\b", re.IGNORECASE | re.DOTALL),
         re.compile(r"\buse.{0,60}\bdeixis\b", re.IGNORECASE | re.DOTALL),
     )
-    for instructions in worktree.rglob("AGENTS.md"):
+    for instructions in worktree.rglob("AGENTS*.md"):
+        if instructions.name not in AGENT_INSTRUCTION_FILES:
+            continue
         try:
             contents = instructions.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
@@ -911,13 +966,16 @@ def _run_trial(
     _check_worktree_contamination(worktree)
 
     task_environment = _task_environment(config, trial.task)
+    evaluation_timeout = (
+        trial.task.evaluation_timeout_seconds or config.evaluation_timeout_seconds
+    )
     precheck: dict[str, Any] | None = None
     if trial.task.precheck_command is not None:
         precheck = _run_captured_command(
             trial.task.precheck_command,
             worktree,
             task_environment,
-            trial.task.evaluation_timeout_seconds or config.evaluation_timeout_seconds,
+            evaluation_timeout,
             artifact_directory / "precheck.stdout",
             artifact_directory / "precheck.stderr",
         )
@@ -945,7 +1003,7 @@ def _run_trial(
         trial.task.evaluation_command,
         worktree,
         task_environment,
-        trial.task.evaluation_timeout_seconds or config.evaluation_timeout_seconds,
+        evaluation_timeout,
         artifact_directory / "evaluation.stdout",
         artifact_directory / "evaluation.stderr",
     )
@@ -1049,7 +1107,10 @@ def run_experiment(
     task_ids: set[str] | None = None,
     arm_names: set[str] | None = None,
     dry_run: bool = False,
+    budget_seconds: int | None = None,
 ) -> None:
+    if budget_seconds is not None and budget_seconds <= 0:
+        raise BenchmarkError("--budget-seconds must be a positive integer")
     output = output.resolve()
     codex_home = codex_home.resolve()
     tasks = tuple(
@@ -1074,26 +1135,69 @@ def run_experiment(
 
     output.mkdir(parents=True, exist_ok=False)
     metadata = _experiment_metadata(selected, codex_home, commits)
+    metadata["budget_seconds"] = budget_seconds
     _write_json(output / "experiment.json", metadata)
     _write_json(output / "schedule.json", _schedule_json(schedule, commits))
     results_path = output / "runs.jsonl"
-    total = len(schedule)
-    for index, trial in enumerate(schedule, start=1):
-        print(f"[{index}/{total}] {trial.id}", flush=True)
-        result = _run_trial(
-            selected,
-            trial,
-            commits[trial.task.id],
-            codex_home,
-            output,
+    results_path.touch()
+    started = time.monotonic()
+    completed_trials = 0
+    completed_blocks = 0
+    stop_reason = "interrupted"
+    try:
+        for _, trials in groupby(
+            schedule, key=lambda trial: (trial.repetition, trial.task.id)
+        ):
+            block = list(trials)
+            task = block[0].task
+            evaluation_timeout = (
+                task.evaluation_timeout_seconds or selected.evaluation_timeout_seconds
+            )
+            precheck_timeout = evaluation_timeout if task.precheck_command else 0
+            if budget_seconds is not None:
+                reserve = len(block) * (
+                    selected.agent_timeout_seconds
+                    + evaluation_timeout
+                    + precheck_timeout
+                    + TRIAL_OVERHEAD_SECONDS
+                )
+                remaining = budget_seconds - (time.monotonic() - started)
+                if remaining < reserve:
+                    stop_reason = "budget"
+                    print(
+                        f"Budget stop before {block[0].id} "
+                        f"({max(remaining, 0):.0f}s remaining, {reserve}s reserved per block).",
+                        flush=True,
+                    )
+                    break
+            for trial in block:
+                print(
+                    f"[{completed_trials + 1}/{len(schedule)}] {trial.id}", flush=True
+                )
+                result = _run_trial(selected, trial, commits[task.id], codex_home, output)
+                _append_jsonl(results_path, result)
+                completed_trials += 1
+                outcome = "PASS" if result["success"] else "FAIL"
+                print(
+                    f"  {outcome}: {result['codex']['wall_seconds']:.1f}s, "
+                    f"{result['codex']['input_tokens']} input tokens",
+                    flush=True,
+                )
+            completed_blocks += 1
+        else:
+            stop_reason = "completed"
+    finally:
+        next_trial = (
+            schedule[completed_trials] if completed_trials < len(schedule) else None
         )
-        _append_jsonl(results_path, result)
-        outcome = "PASS" if result["success"] else "FAIL"
-        print(
-            f"  {outcome}: {result['codex']['wall_seconds']:.1f}s, "
-            f"{result['codex']['input_tokens']} input tokens",
-            flush=True,
+        metadata.update(
+            stop_reason=stop_reason,
+            completed_trials=completed_trials,
+            completed_blocks=completed_blocks,
+            next_trial_id=next_trial.id if next_trial else None,
+            wall_seconds=time.monotonic() - started,
         )
+        _write_json(output / "experiment.json", metadata)
 
 
 def _read_results(path: Path) -> list[dict[str, Any]]:
@@ -1133,6 +1237,34 @@ def _model_tokens(result: dict[str, Any]) -> int | None:
     return input_tokens + output_tokens
 
 
+def _summarize_tool_activity(codex_runs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    tools: dict[tuple[str, str, str], dict[str, int]] = {}
+    for codex in codex_runs:
+        for kind, field in TOOL_EVENT_TYPES.items():
+            for call in codex.get(field, []):
+                server = call.get("server") or ""
+                tool = call.get("tool") or ""
+                counts = tools.setdefault(
+                    (kind, server, tool), {"succeeded": 0, "failed": 0, "unknown": 0}
+                )
+                outcome = call.get("outcome") or _tool_outcome(call.get("status"))
+                counts[outcome if outcome in counts else "unknown"] += 1
+    return [
+        {"kind": kind, "server": server or None, "tool": tool or None, **counts}
+        for (kind, server, tool), counts in sorted(tools.items())
+    ]
+
+
+def _summarize_token_usage(
+    codex_runs: Sequence[dict[str, Any]],
+) -> dict[str, dict[str, int | None]]:
+    usage = {}
+    for field in TOKEN_FIELDS:
+        counts = [codex[field] for codex in codex_runs if type(codex.get(field)) is int]
+        usage[field] = {"tokens": sum(counts) if counts else None, "runs": len(counts)}
+    return usage
+
+
 def summarize_results(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
     by_arm: dict[str, list[dict[str, Any]]] = {}
     for result in results:
@@ -1143,6 +1275,7 @@ def summarize_results(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
         if not arm_results:
             continue
         solved = sum(bool(result.get("success")) for result in arm_results)
+        codex_runs = [result["codex"] for result in arm_results]
         model_tokens = [_model_tokens(result) for result in arm_results]
         token_metrics_complete = all(value is not None for value in model_tokens)
         total_model_tokens = (
@@ -1157,21 +1290,34 @@ def summarize_results(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
                 "solved": solved,
                 "solve_rate": solved / len(arm_results),
                 "timeouts": sum(
-                    bool(result["codex"].get("timed_out")) for result in arm_results
+                    bool(codex.get("timed_out")) for codex in codex_runs
+                ),
+                "evaluation_timeouts": sum(
+                    bool((result.get("evaluation") or {}).get("timed_out"))
+                    for result in arm_results
                 ),
                 "median_wall_seconds": _median(
-                    result["codex"].get("wall_seconds") for result in arm_results
+                    codex.get("wall_seconds") for codex in codex_runs
                 ),
                 "token_complete_runs": sum(value is not None for value in model_tokens),
                 "model_tokens": total_model_tokens,
+                "token_usage": _summarize_token_usage(codex_runs),
                 "tokens_per_solve": (
                     total_model_tokens / solved
                     if solved and total_model_tokens is not None
                     else None
                 ),
                 "median_mcp_calls": _median(
-                    result["codex"].get("mcp_call_count") for result in arm_results
+                    codex.get("mcp_call_count") for codex in codex_runs
                 ),
+                "mcp_observed_runs": sum("mcp_calls" in codex for codex in codex_runs),
+                "deixis_used_runs": sum(
+                    any(
+                        call.get("server") == "deixis" for call in codex.get("mcp_calls", [])
+                    )
+                    for codex in codex_runs
+                ),
+                "tool_activity": _summarize_tool_activity(codex_runs),
             }
         )
 
@@ -1182,6 +1328,7 @@ def summarize_results(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
     comparisons = []
     for name, left, right in (
         ("availability_neutral", "control", "deixis_available"),
+        ("deployment_from_control", "control", "deixis_instructed"),
         ("deployment", "instruction_only", "deixis_instructed"),
         ("instruction_with_deixis", "deixis_available", "deixis_instructed"),
     ):
@@ -1239,15 +1386,15 @@ def _format_optional(value: float | None, digits: int = 1) -> str:
 
 def print_summary(summary: dict[str, Any]) -> None:
     print(
-        "arm                  runs solved  solve%  timeout  median_s  tokens/solve  mcp"
+        "arm                   runs solved  solve% agent timeouts grader timeouts median (s) tokens/solve"
     )
     for row in summary["arms"]:
         print(
             f"{row['arm']:<21} {row['runs']:>4} {row['solved']:>6} "
-            f"{100 * row['solve_rate']:>6.1f} {row['timeouts']:>8} "
-            f"{_format_optional(row['median_wall_seconds']):>9} "
-            f"{_format_optional(row['tokens_per_solve'], 0):>13} "
-            f"{_format_optional(row['median_mcp_calls']):>4}"
+            f"{100 * row['solve_rate']:>6.1f} {row['timeouts']:>14} "
+            f"{row['evaluation_timeouts']:>15} "
+            f"{_format_optional(row['median_wall_seconds']):>10} "
+            f"{_format_optional(row['tokens_per_solve'], 0):>12}"
         )
     if summary["paired_comparisons"]:
         print(
@@ -1259,6 +1406,26 @@ def print_summary(summary: dict[str, Any]) -> None:
                 f"{100 * comparison['solve_rate_difference']:>9.1f} "
                 f"{_format_optional(comparison['median_wall_ratio_when_both_solved'], 2):>11} "
                 f"{_format_optional(comparison['median_token_ratio_when_both_solved'], 2):>12}"
+            )
+    for row in summary["arms"]:
+        print(f"\n{row['arm']}")
+        for field, usage in row["token_usage"].items():
+            tokens = usage["tokens"]
+            total = f"{tokens:,}" if tokens is not None else "NA"
+            print(f"  {field:<26} {total:>12} ({usage['runs']}/{row['runs']} trials)")
+        print(
+            f"  Deixis used in {row['deixis_used_runs']}/"
+            f"{row['mcp_observed_runs']} trials with MCP records"
+        )
+        if row["tool_activity"]:
+            print(f"  {'tool activity':<30} {'succeeded':>9} {'failed':>7} {'unknown':>8}")
+        for activity in row["tool_activity"]:
+            name = activity["kind"]
+            if name == "mcp_tool_call":
+                name = f"{activity['server'] or '?'}/{activity['tool'] or '?'}"
+            print(
+                f"  {name:<30} {activity['succeeded']:>9} "
+                f"{activity['failed']:>7} {activity['unknown']:>8}"
             )
 
 
@@ -1275,11 +1442,13 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--codex-home", type=Path, required=True)
     run.add_argument("--task", action="append", dest="tasks")
     run.add_argument("--arm", action="append", choices=tuple(ARM_BY_NAME), dest="arms")
+    run.add_argument("--budget-seconds", type=int, help="elapsed time budget for trials")
     run.add_argument("--dry-run", action="store_true")
 
     summarize = subparsers.add_parser("summarize", help="summarize runs.jsonl")
     summarize.add_argument("results", type=Path)
     summarize.add_argument("--json", action="store_true", dest="as_json")
+    summarize.add_argument("--repetition", type=int, help="summarize one repetition")
     return parser
 
 
@@ -1310,9 +1479,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 task_ids=requested_tasks,
                 arm_names=set(arguments.arms) if arguments.arms else None,
                 dry_run=arguments.dry_run,
+                budget_seconds=arguments.budget_seconds,
             )
         else:
-            summary = summarize_results(_read_results(arguments.results))
+            results = _read_results(arguments.results)
+            if arguments.repetition is not None:
+                if arguments.repetition <= 0:
+                    raise BenchmarkError("--repetition must be a positive integer")
+                results = [
+                    result
+                    for result in results
+                    if result.get("repetition") == arguments.repetition
+                ]
+            summary = summarize_results(results)
             if arguments.as_json:
                 print(json.dumps(summary, indent=2, sort_keys=True))
             else:

@@ -35,6 +35,12 @@ TASK_ASSETS = (
 IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 CARGO_RESULT = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+(\w+)$")
 GIT_SHA = re.compile(r"^[0-9a-f]{40}$")
+PILOT_MODEL = "gpt-6.2-sol"
+PILOT_INSTRUCTION = (
+    "Use the configured MCP servers for git, GitHub, the file system, and LSP "
+    "when available. Prefer Deixis MCP tools for definitions, references, "
+    "implementations, hover information, and call hierarchies when available."
+)
 
 
 class SweBenchError(RuntimeError):
@@ -285,7 +291,7 @@ def render_benchmark_manifest(
     adapter: Path,
     deixis_command: Path,
     deixis_config: Path,
-    model: str = "gpt-5.6-sol",
+    model: str = PILOT_MODEL,
     reasoning_effort: str = "medium",
     repetitions: int = 2,
     seed: int = 20260907,
@@ -303,21 +309,9 @@ def render_benchmark_manifest(
         f"deixis_command = {_json_string(deixis_command)}",
         f"deixis_config = {_json_string(deixis_config)}",
         "",
-        'arms = ["control", "deixis_available", "instruction_only", "deixis_instructed"]',
+        'arms = ["control", "deixis_instructed", "deixis_available"]',
         "",
-        'instruction = """',
-        "When a task needs semantic code navigation and Deixis is available, try",
-        "`definition`, `type_definition`, `implementation`, or `references` for",
-        "the relevant question before using text search or reading broad file ranges.",
-        "Use ordinary repository tools to locate an initial file or symbol position",
-        "when needed. After editing code in a task with a semantic navigation need,",
-        "use `diagnostics` on the changed files to check for language-server errors,",
-        "and run the relevant tests. If the task has no semantic navigation need, no",
-        "Deixis call is required, including diagnostics. Use `document_symbols` only",
-        "when a file outline is needed; it is never a required step. If Deixis is",
-        "unavailable, a call fails, or its result does not answer the question, fall",
-        "back to ordinary repository tools.",
-        '"""',
+        f"instruction = {_json_string(PILOT_INSTRUCTION)}",
         "",
         "[environment]",
         'RUST_BACKTRACE = "1"',
@@ -793,7 +787,7 @@ def _parser() -> argparse.ArgumentParser:
     prepare.add_argument("--manifest", type=Path, required=True)
     prepare.add_argument("--deixis-command", type=Path, required=True)
     prepare.add_argument("--rust-analyzer", default="rust-analyzer")
-    prepare.add_argument("--model", default="gpt-5.6-sol")
+    prepare.add_argument("--model", default=PILOT_MODEL)
     prepare.add_argument("--reasoning-effort", default="medium")
     prepare.add_argument("--repetitions", type=int, default=2)
     prepare.set_defaults(handler=prepare_suite)

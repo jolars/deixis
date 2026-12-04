@@ -1,37 +1,24 @@
 schema_version = 1
 
 # Pin these for the entire experiment.
-model = "gpt-5.6-sol"
+model = "gpt-6.2-sol"
 reasoning_effort = "medium"
 repetitions = 2
 seed = 20260907
 agent_timeout_seconds = 1200
-evaluation_timeout_seconds = 1200
+evaluation_timeout_seconds = 1800
 
 codex_command = "codex"
 deixis_command = "../../target/release/deixis"
 deixis_config = "../../examples/config.toml"
 
-arms = [
-  "control",
-  "deixis_available",
-  "instruction_only",
-  "deixis_instructed",
-]
+arms = ["control", "deixis_instructed", "deixis_available"]
 
-instruction = """
-When a task needs semantic code navigation and Deixis is available, try
-`definition`, `type_definition`, `implementation`, or `references` for
-the relevant question before using text search or reading broad file ranges.
-Use ordinary repository tools to locate an initial file or symbol position
-when needed. After editing code in a task with a semantic navigation need,
-use `diagnostics` on the changed files to check for language-server errors,
-and run the relevant tests. If the task has no semantic navigation need, no
-Deixis call is required, including diagnostics. Use `document_symbols` only
-when a file outline is needed; it is never a required step. If Deixis is
-unavailable, a call fails, or its result does not answer the question, fall
-back to ordinary repository tools.
-"""
+instruction = """\
+  Use the configured MCP servers for git, GitHub, the file system, and LSP \
+  when available. Prefer Deixis MCP tools for definitions, references, \
+  implementations, hover information, and call hierarchies when available.\
+  """
 
 [environment]
 RUST_BACKTRACE = "1"

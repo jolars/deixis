@@ -182,6 +182,12 @@ class ManifestTests(unittest.TestCase):
         parsed = tomllib.loads(rendered)
 
         self.assertEqual(parsed["schema_version"], 1)
+        self.assertEqual(parsed["model"], "gpt-6.2-sol")
+        self.assertEqual(parsed["arms"], ["control", "deixis_instructed", "deixis_available"])
+        with (MODULE_PATH.parent / "benchmark.example.toml").open("rb") as example:
+            example_manifest = tomllib.load(example)
+        for field in ("model", "arms", "instruction"):
+            self.assertEqual(parsed[field], example_manifest[field])
         self.assertEqual(len(parsed["tasks"]), 1)
         self.assertEqual(parsed["tasks"][0]["revision"], "abc123")
         self.assertEqual(
